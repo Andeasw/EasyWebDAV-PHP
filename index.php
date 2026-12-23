@@ -599,7 +599,12 @@ function all_share_entries(){
     return array_values(array_unique($entries));
 }
 function write_htaccess(){
-    $ht  = "Options -Indexes\nRewriteEngine On\n";
+    $ht  = "Options -Indexes\n";
+    $di = S_NAME;
+    if(strcasecmp(S_NAME, 'index.php') !== 0) $di .= ' index.php';
+    $ht .= "DirectoryIndex " . $di . "\n";
+    $ht .= "RewriteEngine On\n";
+    $ht .= "RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n";
     $ht .= "RewriteRule ^(\\.htpasswd\\.php|\\.shares\\.php|\\.config\\.php|\\.backups/|\\.edit_tmp/|logs/) - [F,L]\n";
     if(!preg_match('/^s-[a-zA-Z0-9_-]+\.php$/i', S_NAME)){
         $ht .= "RewriteRule ^s-[a-zA-Z0-9_-]+\\.php(.*)$ " . S_NAME . "$1 [L,QSA]\n";
@@ -608,7 +613,15 @@ function write_htaccess(){
         if(preg_match('/^s-[a-zA-Z0-9_-]+\.php$/i', $e)) continue;
         $ht .= "RewriteRule ^" . preg_quote($e, '/') . "(.*)$ " . S_NAME . "$1 [L,QSA]\n";
     }
-    $ht .= "RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]";
+    // Front-controller fallback so WebDAV clients can use the directory base URL
+    // (e.g. https://host/ or https://host/dav/) without a virtual "index.php" folder.
+    $scriptUri = '/' . ltrim(str_replace('\\', '/', (string)($_SERVER['SCRIPT_NAME'] ?? ('/' . S_NAME))), '/');
+    if($scriptUri === '/' || $scriptUri === '/.') $scriptUri = '/' . S_NAME;
+    $exclude = preg_quote($scriptUri, '#');
+    $ht .= "RewriteCond %{REQUEST_FILENAME} !-f\n";
+    $ht .= "RewriteCond %{REQUEST_FILENAME} !-d\n";
+    $ht .= "RewriteCond %{REQUEST_URI} !^" . $exclude . "(/|$)\n";
+    $ht .= "RewriteRule ^(.*)$ " . S_NAME . " [L,QSA]";
     $htPath = ROOT . '/.htaccess';
     if(!file_exists($htPath) || @file_get_contents($htPath) !== $ht){
         @file_put_contents($htPath, $ht);
@@ -878,7 +891,8 @@ if($u !== ($ac['u'] ?? '') || !password_verify($p, $ac['h'] ?? '')){
 log_action('LOGIN', 'User: '.$u, $u);
 
 // --- UI & Translation ---
-$lang = (($_COOKIE['l'] ?? 'cn') === 'en') ? 'en' : 'cn';
+$lang = (string)($_COOKIE['l'] ?? 'cn');
+if(!in_array($lang, ['cn', 'en', 'de'], true)) $lang = 'cn';
 $L = [
     'cn' => [
         'home'=>'首页','back'=>'返回上级','up'=>'上传文件','up_folder'=>'文件夹','new'=>'新建文件夹','cr'=>'创建','nm'=>'名称','sz'=>'大小','tm'=>'修改时间','ac'=>'操作',
@@ -960,13 +974,53 @@ $L = [
         'days_left'=>'{n} days left','backup_restored'=>'Restored to selected version','backup_deleted'=>'Backup deleted','legacy_backup'=>'Legacy backup (no path info)',
         'trash_empty'=>'Recycle bin is empty','backup_none'=>'No backups for this file','backup_rule_summary'=>'Max {m} · non-latest kept {d} days · newest forever · recycle bin {r} days',
     ],
+    'de' => [
+        'home'=>'Startseite','back'=>'Zurück','up'=>'Datei hochladen','up_folder'=>'Ordner','new'=>'Neuer Ordner','cr'=>'Erstellen','nm'=>'Name','sz'=>'Größe','tm'=>'Geändert','ac'=>'Aktionen',
+        'dl'=>'Herunterladen','rn'=>'Umbenennen','cp'=>'Kopieren','mv'=>'Verschieben','rm'=>'Löschen','sh'=>'Teilen','emp'=>'Leeres Verzeichnis','tip'=>'Aktion bestätigen','lnk'=>'Direktlink','cpl'=>'Link kopieren',
+        'ok'=>'OK','cc'=>'Abbrechen','tar'=>'Zielpfad','sh_m'=>'Freigabe-Manager','sh_new'=>'Neue Freigabe','sh_up'=>'Einstellungen aktualisieren','sh_rnd'=>'Zufällig','sh_cus'=>'Benutzerdefiniert',
+        'sh_del'=>'Freigabe aufheben','sh_ok'=>'Link kopiert','exp'=>'Gültig für','uses'=>'Nutzung','unlimited'=>'Unbegrenzt','days'=>'Tage','hours'=>'Stunden','mins'=>'Minuten',
+        'max_uses'=>'Max. Aufrufe','set'=>'Einstellungen','link_copied'=>'Link kopiert','exp_never'=>'Nie','exp_1d'=>'1 Tag','exp_7d'=>'7 Tage','exp_30d'=>'30 Tage',
+        'uses_1'=>'1 Aufruf','uses_5'=>'5 Aufrufe','uses_10'=>'10 Aufrufe','uses_50'=>'50 Aufrufe','custom'=>'Benutzerdefiniert','sharing'=>'Freigabe-Einstellungen','save'=>'Speichern','modify'=>'Freigabe bearbeiten',
+        'log_title'=>'Aktivitätsprotokoll','log_download'=>'Download-Log','log_clear'=>'Protokoll leeren','st_exp'=>'ABGELAUFEN','st_ok'=>'FREIGEGEBEN','st_wait'=>'WARTEND','stat'=>'Statistiken',
+        'exp_at'=>'Ablaufdatum','start_at'=>'Startet am','used'=>'Genutzt','delay'=>'Startverzögerung','delay_none'=>'Sofort','delay_10m'=>'In 10 Min.','delay_1h'=>'In 1 Std.',
+        'path_ph'=>'Pfad eingeben + Enter...','pwd'=>'Passwort','pwd_ph'=>'Leerlassen = kein Passwort','sel_all'=>'Alle auswählen','batch'=>'Massenaktion','del_sel'=>'Auswahl löschen','drag_tip'=>'Hierher ziehen zum Hochladen',
+        'edit'=>'Bearbeiten','set_title'=>'Systemeinstellungen','share_entry'=>'Name der Freigabe-Einstiegsdatei',
+        'share_entry_tip'=>'Einstiegsdatei für Freigabelinks (z. B. share.php). Leer lassen zum automatischen Erzeugen. Änderungen gelten sofort für neue Links; alte s-*.php-Links bleiben kompatibel.',
+        'share_link_fmt'=>'Link-Format: ','entry_opt'=>'Einstiegsdatei (optional)','entry_opt_ph'=>'Leer = globale Einstiegsdatei',
+        'entry_tip'=>'Optionale eigene Einstiegsdatei für diese Freigabe. Leer lassen für die globale Einstiegsdatei.',
+        'tok_tip'=>'Benutzerdefinierter Pfad: nur Buchstaben, Ziffern, - und _, Länge 1-128.','tok_ph'=>'Buchstaben, Ziffern, -, _, 1-128',
+        'pwd_set'=>'Passwort ist gesetzt; leer lassen zum Beibehalten','pwd_set_short'=>'Passwort gesetzt; leer = unverändert','pwd_none'=>'Kein Passwort gesetzt','pwd_keep'=>'Leer lassen zum Beibehalten des aktuellen Passworts','pwd_clear'=>'Passwort löschen',
+        'saving'=>'Speichern...','loading'=>'Laden...','unsaved'=>'Ungespeicherte Änderungen','save_ok'=>'Gespeichert','save_fail'=>'Speichern fehlgeschlagen','load_fail'=>'Laden fehlgeschlagen',
+        'too_large'=>'Datei zu groß für die Online-Bearbeitung',
+        'token_invalid'=>'Ungültiger benutzerdefinierter Pfad: nur Buchstaben, Ziffern, - und _, Länge 1-128',
+        'token_exists'=>'Dieser benutzerdefinierte Pfad wird bereits von einer anderen Freigabe verwendet',
+        'entry_invalid'=>'Ungültiger Einstiegsdateiname oder Konflikt mit vorhandener Datei (Buchstaben, Ziffern, -, _, Endung .php)',
+        'file_not_found'=>'Datei nicht gefunden','share_not_found'=>'Freigabe nicht gefunden oder bereits gelöscht','settings_saved'=>'Einstellungen gespeichert','editor'=>'Online-Editor','chars'=>'Zeichen',
+        'show'=>'Anzeigen','hide'=>'Ausblenden','created_at'=>'Erstellt','last_access'=>'Letzter Zugriff','access_log'=>'Zugriffsprotokoll','no_access'=>'Noch kein Zugriff',
+        'cp_direct'=>'Direktlink kopieren','qr'=>'QR-Code','qr_title'=>'Freigabe-QR-Code','download_qr'=>'QR-Code herunterladen','direct_copied'=>'Direktlink kopiert','qr_fail'=>'QR-Code-Erzeugung fehlgeschlagen',
+        'batch_share'=>'Massenfreigabe','batch_unshare'=>'Massenfreigabe aufheben','batch_share_done'=>'{n} Freigabe(n) erstellt, {s} übersprungen','batch_unshare_done'=>'{n} Freigabe(n) entfernt',
+        'checking'=>'Prüfe...','check_failed'=>'Prüfung fehlgeschlagen, bitte erneut versuchen',
+        'find'=>'Suchen & Ersetzen','find_ph'=>'Suchen','repl_ph'=>'Ersetzen durch','find_next'=>'Weitersuchen','replace'=>'Ersetzen','replace_all'=>'Alle ersetzen','case_sensitive'=>'Groß-/Kleinschreibung beachten',
+        'encoding'=>'Kodierung','reload'=>'Neu laden','no_matches'=>'Keine Treffer','replaced_n'=>'{n} ersetzt','match_n'=>'{n} Treffer','lines'=>'Zeilen','backed_up'=>'gesichert',
+        'editor_max'=>'Maximale Dateigröße (MB)','editor_max_hint'=>'Bereich 1–50 MB, Standard 2 MB','editor_backup'=>'Automatische Sicherung vor dem Speichern','editor_backup_hint'=>'Sichert die Originaldatei vor dem Speichern im Editor; Bereinigung nach den Regeln unten',
+        'default_sort'=>'Standardsortierung','sort_name_asc'=>'Name A→Z','sort_name_desc'=>'Name Z→A','sort_time_desc'=>'Geändert neueste','sort_time_asc'=>'Geändert älteste','sort_size_desc'=>'Größe größte','sort_size_asc'=>'Größe kleinste',
+        'backup_max'=>'Max. Sicherungen pro Datei','backup_max_hint'=>'Standard 3; älteste wird bei Überschreitung entfernt',
+        'backup_retention'=>'Aufbewahrung (Tage)','backup_retention_hint'=>'Standard 7 Tage; nicht neueste Sicherungen laufen ab',
+        'backup_recycle'=>'Papierkorb nach Dateilöschung (Tage)','backup_recycle_hint'=>'Standard 7 Tage; Sicherungen gelöschter Dateien bleiben 7 Tage',
+        'backup_keep_latest'=>'Neueste Sicherung dauerhaft behalten','backup_keep_latest_hint'=>'Nur die neueste Sicherung unterliegt nicht dem Ablauf',
+        'backups'=>'Sicherungen','versions'=>'Versionsverlauf','backup_title'=>'Sicherungsverwaltung','no_backups'=>'Keine Sicherungen','restore'=>'Wiederherstellen','delete'=>'Löschen',
+        'restore_confirm'=>'Diese Version wiederherstellen? Der aktuelle Dateiinhalt wird überschrieben.','delete_backup_confirm'=>'Diese Sicherung löschen? Dies kann nicht rückgängig gemacht werden.',
+        'recycle_bin'=>'Papierkorb','active_backups'=>'Dateisicherungen','deleted_at'=>'Gelöscht','expires_at'=>'Gültig bis','permanent_badge'=>'Dauerhaft','latest_badge'=>'Neueste',
+        'days_left'=>'Noch {n} Tage','backup_restored'=>'Auf ausgewählte Version wiederhergestellt','backup_deleted'=>'Sicherung gelöscht','legacy_backup'=>'Alte Sicherung (ohne Pfadinfo)',
+        'trash_empty'=>'Papierkorb ist leer','backup_none'=>'Keine Sicherungen für diese Datei','backup_rule_summary'=>'Max {m} · nicht neueste {d} Tage · neueste dauerhaft · Papierkorb {r} Tage',
+    ],
 ];
-if(isset($_GET['l']) && in_array($_GET['l'], ['cn', 'en'], true)){
+if(isset($_GET['l']) && in_array($_GET['l'], ['cn', 'en', 'de'], true)){
     setcookie('l', $_GET['l'], time() + 31536000, '/');
     header('Location: ' . BASE . '/' . S_NAME);
     exit;
 }
-function T($k){ global $L, $lang; return $L[$lang][$k] ?? $k; }
+function T($k){ global $L, $lang; return $L[$lang][$k] ?? ($L['en'][$k] ?? $k); }
 
 // --- Log Actions ---
 if(isset($_GET['log_action'])){
@@ -1015,28 +1069,64 @@ if($_SERVER['REQUEST_METHOD'] === 'POST'){
 
 // --- Core Class ---
 class Dav {
-    private $uri, $req, $path;
+    private $uri, $davBase, $req, $path;
 
     public function __construct(){
-        $this->uri = strtok($_SERVER['SCRIPT_NAME'], '?');
-        $u = rawurldecode(explode('?', $_SERVER['REQUEST_URI'])[0]);
-        if(strpos($u, $this->uri) === 0){
-            $this->req = substr($u, strlen($this->uri));
+        $script = (string)($_SERVER['SCRIPT_NAME'] ?? '');
+        $script = '/' . ltrim(str_replace('\\', '/', $script), '/');
+        if($script === '/' || $script === '/.') $script = '/' . S_NAME;
+        $dirBase = str_replace('\\', '/', dirname($script));
+        if($dirBase === '/' || $dirBase === '.' || $dirBase === '\\') $dirBase = '';
+        else $dirBase = rtrim($dirBase, '/');
+        $this->uri = $script; // UI / management links always use the script path
+        $u = rawurldecode((string)(explode('?', (string)($_SERVER['REQUEST_URI'] ?? '/'))[0] ?? '/'));
+        if($u === '') $u = '/';
+        $req = null;
+        if($script !== '/' && ($u === $script || strpos($u, $script . '/') === 0)){
+            // Standard access: https://host/index.php/... or https://host/webdav.php/...
+            $this->davBase = $script;
+            $req = substr($u, strlen($script));
         } else {
-            // Rewritten through a share entry (e.g. /share.php/docs or /s-xxxxx.php/docs)
             $rel = ltrim($u, '/');
-            $seg = explode('/', $rel)[0];
-            if($seg !== '' && (in_array($seg, all_share_entries(), true) || preg_match('/^s-[a-zA-Z0-9_-]+\.php$/i', $seg))){
-                $this->req = substr($rel, strlen($seg));
+            $seg = explode('/', $rel)[0] ?? '';
+            $isEntry = ($seg !== '' && (in_array($seg, all_share_entries(), true) || preg_match('/^s-[a-zA-Z0-9_-]+\.php$/i', $seg)));
+            if($isEntry && strpos($rel, '/') !== false){
+                // Management UI browsed through a rewritten share entry (e.g. /share.php/docs)
+                $this->davBase = $script;
+                $req = substr($rel, strlen($seg));
+            } elseif($dirBase === '' || $u === $dirBase || strpos($u, $dirBase . '/') === 0){
+                // Directory-index / front-controller access: https://host/ (or https://host/dav/)
+                // Advertise hrefs relative to this base so clients do not see a virtual "index.php" folder.
+                $this->davBase = $dirBase;
+                $req = ($dirBase === '') ? $u : substr($u, strlen($dirBase));
+            } elseif($isEntry){
+                $this->davBase = $script;
+                $req = substr($rel, strlen($seg));
             } else {
-                $this->req = $u;
+                $this->davBase = $script;
+                $req = $u;
             }
         }
-        $this->req = rtrim((string)$this->req, '/');
+        $this->req = rtrim((string)$req, '/');
         if($this->req === '') $this->req = '/';
+        if($this->req[0] !== '/') $this->req = '/' . $this->req;
         $this->path = $this->cleanPath($this->req);
     }
-
+    private function stripDavBase($path){
+        $path = (string)$path;
+        if($path === '') return null;
+        $bases = [$this->davBase];
+        if($this->uri !== $this->davBase) $bases[] = $this->uri;
+        foreach($bases as $b){
+            if($b === ''){
+                if($path[0] === '/') return $path;
+                continue;
+            }
+            if($path === $b) return '/';
+            if(strpos($path, $b . '/') === 0) return substr($path, strlen($b));
+        }
+        return null;
+    }
     private function cleanPath($req){
         $parts = array_filter(explode('/', trim((string)$req, '/')), function($p){ return $p !== '' && $p !== '.' && $p !== '..'; });
         $clean = [];
@@ -1744,7 +1834,8 @@ class Dav {
         foreach($items as $f){
             if(!file_exists($f) || $this->isDenied(basename($f))) continue;
             $rel = str_replace('\\', '/', substr($f, strlen(S_PATH)));
-            $href = $this->uri . ($rel === '' ? '/' : str_replace('%2F', '/', rawurlencode($rel)));
+            $href = rtrim($this->davBase, '/') . ($rel === '' ? '/' : str_replace('%2F', '/', rawurlencode($rel)));
+            if(is_dir($f) && substr($href, -1) !== '/') $href .= '/';
             echo '<D:response><D:href>' . htmlspecialchars($href, ENT_XML1) . '</D:href><D:propstat><D:prop>';
             echo '<D:displayname>' . htmlspecialchars(basename($f), ENT_XML1) . '</D:displayname>';
             echo '<D:getlastmodified>' . gmdate('D, d M Y H:i:s T', filemtime($f)) . '</D:getlastmodified>';
@@ -1767,8 +1858,8 @@ class Dav {
         $d = $_SERVER['HTTP_DESTINATION'] ?? '';
         if($d === ''){ http_response_code(400); exit; }
         $dp = rawurldecode((string)parse_url($d, PHP_URL_PATH));
-        if(strpos($dp, $this->uri) !== 0){ http_response_code(502); exit; }
-        $rd = substr($dp, strpos($dp, $this->uri) + strlen($this->uri));
+        $rd = $this->stripDavBase($dp);
+        if($rd === null){ http_response_code(502); exit; }
         $parts = array_filter(explode('/', trim($rd, '/')), function($p){ return $p !== '' && $p !== '.' && $p !== '..' && !$this->isDenied($p); });
         $dst = S_PATH . '/' . implode('/', $parts);
         if($this->isDenied(basename($dst)) || $dst === S_PATH || $this->path === S_PATH){ http_response_code(403); exit; }
@@ -1929,6 +2020,7 @@ class Dav {
         ];
 
         $dk = (($_COOKIE['dk'] ?? '') === 'dark') ? 'dark' : '';
+        $htmlLang = ['cn' => 'zh-CN', 'en' => 'en', 'de' => 'de'][$lang] ?? 'zh-CN';
         $globalEntry = default_share_entry();
         $reqParts = array_filter(explode('/', trim($this->req, '/')), function($p){ return $p !== ''; });
         $dirUrl = $this->uri . ($reqParts ? '/' . implode('/', array_map('rawurlencode', $reqParts)) : '');
@@ -1952,7 +2044,7 @@ class Dav {
             'flash' => ($flash && !empty($flash['msg'])) ? $flash : null,
         ];
         $jsonFlags = JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT | (defined('JSON_INVALID_UTF8_SUBSTITUTE') ? JSON_INVALID_UTF8_SUBSTITUTE : 0);
-        ?><!DOCTYPE html><html lang="<?=$lang?>"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>EasyWebDAV</title>
+        ?><!DOCTYPE html><html lang="<?=$htmlLang?>"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>EasyWebDAV</title>
         <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' width='64' height='64'%3E%3Cdefs%3E%3ClinearGradient id='a' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%2364B5F6'/%3E%3Cstop offset='100%25' stop-color='%232196F3'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath fill='url(%23a)' d='M18 46h28c7 0 12-5.5 12-12 0-6-4.3-10.8-10.2-11.7C45.5 15 39.3 11 32 11s-13.5 4-15.8 11.3C10.3 23.2 6 28 6 34c0 6.5 5 12 12 12z'/%3E%3C/svg%3E">
         <style>
         :root{--bg-g:linear-gradient(135deg, #e0f7fa 0%, #fce4ec 100%);--bg:rgba(255,255,255,0.94);--tx:#263238;--bd:#cfd8dc;--hv:#f5f7fa;--p:#5c6bc0;--pd:#3949ab;--ac:#26a69a;--er:#ef5350;--wa:#fb8c00;--sh:0 12px 32px -8px rgba(0,0,0,0.08);}
@@ -2148,7 +2240,7 @@ class Dav {
                 <button class="ab" onclick="openSettings()" title="<?=T('set_title')?>" style="padding:8px"><?=$I['gear']?></button>
                 <?php if(LOG_ENABLED): ?><button onclick="showLogs()" class="ab" title="<?=T('log_title')?>" style="padding:8px"><?=$I['log']?></button><?php endif; ?>
                 <button class="tg" onclick="mode()"><svg class="float-icon" width="24" height="24" viewBox="0 0 24 24" fill="#FDB813"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg></button>
-                <div style="font-size:13px;font-weight:600"><a href="?l=cn" style="text-decoration:none;color:<?=$lang=='cn'?'var(--p)':'#78909c'?>">CN</a> <span style="color:#cfd8dc">|</span> <a href="?l=en" style="text-decoration:none;color:<?=$lang=='en'?'var(--p)':'#78909c'?>">EN</a></div>
+                <div style="font-size:13px;font-weight:600"><a href="?l=cn" style="text-decoration:none;color:<?=$lang=='cn'?'var(--p)':'#78909c'?>">CN</a> <span style="color:#cfd8dc">|</span> <a href="?l=en" style="text-decoration:none;color:<?=$lang=='en'?'var(--p)':'#78909c'?>">EN</a> <span style="color:#cfd8dc">|</span> <a href="?l=de" style="text-decoration:none;color:<?=$lang=='de'?'var(--p)':'#78909c'?>">DE</a></div>
             </div>
         </header>
         <div class="bar">
