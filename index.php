@@ -28,6 +28,11 @@ if(LOG_ENABLED && !file_exists(LOG_PATH)) @mkdir(LOG_PATH, 0755, true);
 if(session_status()===PHP_SESSION_NONE) session_start();
 if(empty($_SESSION['t'])) $_SESSION['t']=bin2hex(random_bytes(32));
 $csrf=$_SESSION['t'];
+// Chunked editor save requests are stateless after CSRF; release the session lock before auth
+// so parallel chunks can be handled concurrently by PHP-FPM/Apache workers.
+if(($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['act']) && in_array($_POST['act'], ['save_begin','save_chunk','save_finish','save_abort'], true)){
+    if(session_status() === PHP_SESSION_ACTIVE) session_write_close();
+}
 
 // --- Constants & Pathing ---
 define('ROOT', __DIR__);
@@ -99,6 +104,25 @@ function edit_max_bytes(){
     if($v <= 0) $v = 2 * 1024 * 1024;
     return max(1024 * 1024, min(50 * 1024 * 1024, $v));
 }
+function ini_size_bytes($val){
+    $val = trim((string)$val);
+    if($val === '') return 0;
+    $last = strtolower($val[strlen($val) - 1]);
+    $num = floatval($val);
+    if($last === 'g') $num *= 1024 * 1024 * 1024;
+    elseif($last === 'm') $num *= 1024 * 1024;
+    elseif($last === 'k') $num *= 1024;
+    return intval($num);
+}
+function editor_chunk_bytes(){
+    $limit = ini_size_bytes(ini_get('post_max_size'));
+    if($limit <= 0) $limit = 8 * 1024 * 1024;
+    $suh = ini_get('suhosin.post.max_value_length');
+    if($suh !== false && intval($suh) > 0) $limit = min($limit, intval($suh));
+    // Base64 transport expands by ~33%; keep each request well below the limit
+    $chunk = intval($limit / 4);
+    return max(4 * 1024, min(32 * 1024, $chunk));
+}
 function editor_backup_enabled(){
     $c = cfg();
     return !array_key_exists('editor_backup', $c) ? true : !empty($c['editor_backup']);
@@ -156,24 +180,371 @@ function convert_from_utf8($data, $enc){
     }
     return false;
 }
-function backup_editor_file($target, $rel){
+function format_bytes($b){
+    $u = ['B', 'KB', 'MB', 'GB'];
+    $i = 0; $b = floatval($b);
+    while($b >= 1024 && $i < 3){ $b /= 1024; $i++; }
+    return round($b, 2) . ' ' . $u[$i];
+}
+function backup_max_count(){
+    $c = cfg();
+    $v = intval($c['backup_max'] ?? 0);
+    if($v <= 0) $v = 3;
+    return max(1, min(50, $v));
+}
+function backup_retention_days(){
+    $c = cfg();
+    $v = intval($c['backup_retention_days'] ?? 0);
+    if($v <= 0) $v = 7;
+    return max(1, min(365, $v));
+}
+function backup_recycle_days(){
+    $c = cfg();
+    $v = intval($c['backup_recycle_days'] ?? 0);
+    if($v <= 0) $v = 7;
+    return max(1, min(365, $v));
+}
+function backup_keep_latest(){
+    $c = cfg();
+    return !array_key_exists('backup_keep_latest', $c) ? true : !empty($c['backup_keep_latest']);
+}
+function backup_dir(){
     $dir = ROOT . '/.backups';
     if(!is_dir($dir)){
         @mkdir($dir, 0755, true);
         if(!file_exists($dir . '/.htaccess')) @file_put_contents($dir . '/.htaccess', "Deny from all");
     }
-    if(!is_dir($dir)) return '';
-    $prefix = substr(sha1((string)$rel), 0, 16);
-    $stamp = date('Ymd-His');
-    $bak = $dir . '/' . $prefix . '.' . $stamp . '.bak';
-    if(file_exists($bak)) $bak = $dir . '/' . $prefix . '.' . $stamp . '_' . substr(bin2hex(random_bytes(2)), 0, 4) . '.bak';
-    if(!@copy($target, $bak)) return '';
-    $files = glob($dir . '/' . $prefix . '.*.bak');
-    if(is_array($files) && count($files) > 10){
-        rsort($files);
-        foreach(array_slice($files, 10) as $old) @unlink($old);
+    return is_dir($dir) ? $dir : '';
+}
+function backup_meta_file($dir, $bn){
+    return $dir . '/' . preg_replace('/\.bak$/i', '', $bn) . '.meta';
+}
+function backup_read_meta($bn){
+    $dir = backup_dir();
+    if($dir === '') return null;
+    $mf = backup_meta_file($dir, $bn);
+    if(!is_file($mf)) return null;
+    $m = json_decode((string)@file_get_contents($mf), true);
+    return is_array($m) ? $m : null;
+}
+function backup_write_meta($bn, $meta){
+    $dir = backup_dir();
+    if($dir === '') return false;
+    return @file_put_contents(backup_meta_file($dir, $bn), json_encode($meta), LOCK_EX) !== false;
+}
+function backup_delete_files($bn){
+    $dir = backup_dir();
+    if($dir === '') return;
+    if(!preg_match('/^[a-f0-9]{16}\.[A-Za-z0-9_\-]+\.bak$/', $bn)) return;
+    @unlink($dir . '/' . $bn);
+    @unlink(backup_meta_file($dir, $bn));
+}
+function backup_safe_rel($rel){
+    $rel = str_replace('\\', '/', trim((string)$rel, '/'));
+    if($rel === '') return false;
+    $parts = explode('/', $rel);
+    $clean = [];
+    foreach($parts as $p){
+        if($p === '' || $p === '.' || $p === '..') return false;
+        if(in_array($p, DENY, true) || preg_match('/[\/\\\\:\*\?"<>\|\x00-\x1F]/', $p)) return false;
+        $clean[] = $p;
     }
-    return basename($bak);
+    return implode('/', $clean);
+}
+function backup_group_key($path, $bn){
+    if($path !== '') return 'p:' . $path;
+    $pos = strpos($bn, '.');
+    return 'h:' . ($pos === false ? $bn : substr($bn, 0, $pos));
+}
+function backup_scan(){
+    $dir = backup_dir();
+    if($dir === '') return [];
+    $files = glob($dir . '/*.bak');
+    if(!is_array($files)) return [];
+    $items = [];
+    foreach($files as $f){
+        $bn = basename($f);
+        if(!preg_match('/^[a-f0-9]{16}\.[A-Za-z0-9_\-]+\.bak$/', $bn)) continue;
+        $meta = backup_read_meta($bn);
+        $path = ($meta && isset($meta['path'])) ? (string)$meta['path'] : '';
+        $time = ($meta && !empty($meta['time'])) ? floatval($meta['time']) : intval(@filemtime($f));
+        $del = $meta ? intval($meta['deleted_at'] ?? 0) : 0;
+        $items[] = [
+            'id' => $bn,
+            'file' => $f,
+            'prefix' => substr($bn, 0, 16),
+            'path' => $path,
+            'time' => $time,
+            'deleted_at' => $del,
+            'size' => intval(@filesize($f)),
+            'has_meta' => is_array($meta),
+        ];
+    }
+    return $items;
+}
+function backup_gc(){
+    $dir = backup_dir();
+    if($dir === '') return;
+    @file_put_contents($dir . '/.gc', time(), LOCK_EX);
+    $now = time();
+    $max = backup_max_count();
+    $retSec = backup_retention_days() * 86400;
+    $recSec = backup_recycle_days() * 86400;
+    $keepLatest = backup_keep_latest();
+    $groups = [];
+    foreach(backup_scan() as $it){
+        if($it['deleted_at'] > 0){
+            if($now - $it['deleted_at'] > $recSec) backup_delete_files($it['id']);
+            continue;
+        }
+        $key = backup_group_key($it['path'], $it['id']);
+        $groups[$key][] = $it;
+    }
+    foreach($groups as $group){
+        usort($group, function($a, $b){
+            if($a['time'] !== $b['time']) return $b['time'] <=> $a['time'];
+            return strcmp($b['id'], $a['id']);
+        });
+        foreach($group as $idx => $it){
+            $isLatest = ($idx === 0);
+            $tooMany = ($idx >= $max);
+            $expired = ($retSec > 0 && ($now - $it['time']) > $retSec);
+            if($tooMany || ($expired && !($isLatest && $keepLatest))){
+                backup_delete_files($it['id']);
+            }
+        }
+    }
+}
+function backup_gc_if_due(){
+    $dir = backup_dir();
+    if($dir === '') return;
+    $gc = $dir . '/.gc';
+    $last = is_file($gc) ? intval(@file_get_contents($gc)) : 0;
+    if($last <= 0 || time() - $last > 3600) backup_gc();
+}
+function backup_editor_file($target, $rel){
+    $dir = backup_dir();
+    if($dir === '') return '';
+    $safeRel = backup_safe_rel($rel);
+    if($safeRel === false) $safeRel = '';
+    // Reactivate backups of this path if the file exists again
+    if($safeRel !== ''){
+        foreach(glob($dir . '/*.meta') ?: [] as $mf){
+            $m = json_decode((string)@file_get_contents($mf), true);
+            if(is_array($m) && ($m['path'] ?? '') === $safeRel && !empty($m['deleted_at'])){
+                $m['deleted_at'] = 0;
+                @file_put_contents($mf, json_encode($m), LOCK_EX);
+            }
+        }
+    }
+    $prefix = substr(sha1((string)$safeRel), 0, 16);
+    $stamp = date('Ymd-His');
+    $bn = $prefix . '.' . $stamp . '.bak';
+    if(file_exists($dir . '/' . $bn)) $bn = $prefix . '.' . $stamp . '_' . substr(bin2hex(random_bytes(2)), 0, 4) . '.bak';
+    if(!@copy($target, $dir . '/' . $bn)) return '';
+    backup_write_meta($bn, ['path' => $safeRel, 'time' => microtime(true), 'size' => intval(@filesize($target)), 'deleted_at' => 0]);
+    backup_gc();
+    return $bn;
+}
+function backup_mark_deleted($rel){
+    $dir = backup_dir();
+    if($dir === '') return 0;
+    $rel = str_replace('\\', '/', trim((string)$rel, '/'));
+    if($rel === '') return 0;
+    $now = time();
+    $cnt = 0;
+    foreach(glob($dir . '/*.meta') ?: [] as $mf){
+        $m = json_decode((string)@file_get_contents($mf), true);
+        if(!is_array($m)) continue;
+        $p = (string)($m['path'] ?? '');
+        if($p === '') continue;
+        if($p === $rel || strpos($p, $rel . '/') === 0){
+            if(empty($m['deleted_at'])){
+                $m['deleted_at'] = $now;
+                @file_put_contents($mf, json_encode($m), LOCK_EX);
+                $cnt++;
+            }
+        }
+    }
+    return $cnt;
+}
+function backup_update_paths($oldRel, $newRel){
+    $dir = backup_dir();
+    if($dir === '') return;
+    $oldRel = str_replace('\\', '/', trim((string)$oldRel, '/'));
+    $newRel = str_replace('\\', '/', trim((string)$newRel, '/'));
+    if($oldRel === '' || $newRel === '' || $oldRel === $newRel) return;
+    foreach(glob($dir . '/*.meta') ?: [] as $mf){
+        $m = json_decode((string)@file_get_contents($mf), true);
+        if(!is_array($m)) continue;
+        $p = (string)($m['path'] ?? '');
+        if($p === '') continue;
+        $np = null;
+        if($p === $oldRel) $np = $newRel;
+        elseif(strpos($p, $oldRel . '/') === 0) $np = $newRel . substr($p, strlen($oldRel));
+        if($np !== null && $np !== $p){
+            $m['path'] = $np;
+            $m['deleted_at'] = 0;
+            @file_put_contents($mf, json_encode($m), LOCK_EX);
+        }
+    }
+}
+function backup_activate_path($rel){
+    $dir = backup_dir();
+    if($dir === '') return;
+    $rel = (string)$rel;
+    foreach(glob($dir . '/*.meta') ?: [] as $mf){
+        $m = json_decode((string)@file_get_contents($mf), true);
+        if(is_array($m) && ($m['path'] ?? '') === $rel && !empty($m['deleted_at'])){
+            $m['deleted_at'] = 0;
+            @file_put_contents($mf, json_encode($m), LOCK_EX);
+        }
+    }
+}
+function backup_restore($id){
+    $dir = backup_dir();
+    if($dir === '') return ['ok' => false, 'error' => 'Backup dir unavailable'];
+    if(!preg_match('/^[a-f0-9]{16}\.[A-Za-z0-9_\-]+\.bak$/', $id)) return ['ok' => false, 'error' => 'Invalid backup id'];
+    $src = $dir . '/' . $id;
+    if(!is_file($src)) return ['ok' => false, 'error' => 'Backup not found'];
+    $meta = backup_read_meta($id);
+    if(!$meta || empty($meta['path'])) return ['ok' => false, 'error' => 'Backup has no path metadata'];
+    $rel = backup_safe_rel((string)$meta['path']);
+    if($rel === false) return ['ok' => false, 'error' => 'Invalid backup path'];
+    $target = S_PATH . '/' . $rel;
+    $parent = dirname($target);
+    if(!is_dir($parent) && !@mkdir($parent, 0755, true)) return ['ok' => false, 'error' => 'Cannot create directory'];
+    if(is_file($target)){
+        $tmp = $dir . '/.' . $id . '.' . bin2hex(random_bytes(3)) . '.tmp';
+        if(!@copy($src, $tmp)) return ['ok' => false, 'error' => 'Temp copy failed'];
+        if(editor_backup_enabled()) backup_editor_file($target, $rel);
+        $ok = @rename($tmp, $target);
+        if(!$ok){
+            $data = @file_get_contents($tmp);
+            $ok = ($data !== false && @file_put_contents($target, $data, LOCK_EX) !== false);
+        }
+        @unlink($tmp);
+        if(!$ok) return ['ok' => false, 'error' => 'Write failed'];
+        @chmod($target, 0644);
+    } else {
+        if(!@copy($src, $target)) return ['ok' => false, 'error' => 'Restore failed'];
+        @chmod($target, 0644);
+    }
+    @touch($target);
+    backup_activate_path($rel);
+    backup_gc();
+    log_action('BACKUP_RESTORE', 'File: ' . $rel . ' From: ' . $id);
+    return ['ok' => true, 'path' => $rel];
+}
+function backup_handle_request(){
+    global $csrf, $u;
+    $action = (string)($_POST['backup_action'] ?? ($_GET['backup_action'] ?? ''));
+    if($action === 'list'){
+        backup_gc();
+        $filter = isset($_GET['file']) ? str_replace('\\', '/', trim((string)$_GET['file'], '/')) : '';
+        $now = time();
+        $retSec = backup_retention_days() * 86400;
+        $recSec = backup_recycle_days() * 86400;
+        $keepLatest = backup_keep_latest();
+        $items = backup_scan();
+        usort($items, function($a, $b){
+            if($a['time'] !== $b['time']) return $b['time'] <=> $a['time'];
+            return strcmp($b['id'], $a['id']);
+        });
+        $latestByGroup = [];
+        foreach($items as $it){
+            if($it['deleted_at'] > 0) continue;
+            $k = backup_group_key($it['path'], $it['id']);
+            if(!isset($latestByGroup[$k])) $latestByGroup[$k] = $it['id'];
+        }
+        $records = [];
+        foreach($items as $it){
+            if($filter !== '' && $it['path'] !== $filter) continue;
+            $k = backup_group_key($it['path'], $it['id']);
+            $isLatest = ($it['deleted_at'] === 0 && ($latestByGroup[$k] ?? '') === $it['id']);
+            $expiresAt = 0;
+            if($it['deleted_at'] > 0) $expiresAt = $it['deleted_at'] + $recSec;
+            elseif(!($isLatest && $keepLatest)) $expiresAt = $it['time'] + $retSec;
+            $records[] = [
+                'id' => $it['id'],
+                'path' => $it['path'],
+                'prefix' => $it['prefix'],
+                'time' => $it['time'],
+                'time_str' => date('Y-m-d H:i:s', intval($it['time'])),
+                'size' => $it['size'],
+                'size_h' => format_bytes($it['size']),
+                'deleted_at' => $it['deleted_at'],
+                'deleted_str' => $it['deleted_at'] > 0 ? date('Y-m-d H:i:s', intval($it['deleted_at'])) : '',
+                'expires_at' => $expiresAt,
+                'expires_str' => $expiresAt > 0 ? date('Y-m-d H:i:s', intval($expiresAt)) : '',
+                'days_left' => $it['deleted_at'] > 0 ? max(0, intval(ceil(($expiresAt - $now) / 86400))) : 0,
+                'latest' => $isLatest,
+                'can_restore' => $it['path'] !== '' && backup_safe_rel($it['path']) !== false,
+            ];
+        }
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode([
+            'ok' => true,
+            'records' => $records,
+            'retention_days' => backup_retention_days(),
+            'recycle_days' => backup_recycle_days(),
+            'max_backups' => backup_max_count(),
+            'keep_latest' => $keepLatest,
+        ], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    if($_SERVER['REQUEST_METHOD'] !== 'POST' || empty($_POST['t']) || !hash_equals((string)$csrf, (string)$_POST['t'])){
+        http_response_code(403);
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode(['ok' => false, 'error' => 'CSRF token mismatch']);
+        exit;
+    }
+    if($action === 'restore'){
+        $id = basename((string)($_POST['id'] ?? ''));
+        $res = backup_restore($id);
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode($res, JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    if($action === 'delete'){
+        $id = basename((string)($_POST['id'] ?? ''));
+        $dir = backup_dir();
+        if($dir === '' || !preg_match('/^[a-f0-9]{16}\.[A-Za-z0-9_\-]+\.bak$/', $id) || !is_file($dir . '/' . $id)){
+            header('Content-Type: application/json; charset=utf-8');
+            echo json_encode(['ok' => false, 'error' => 'Backup not found']);
+            exit;
+        }
+        backup_delete_files($id);
+        log_action('BACKUP_DELETE', 'Backup: ' . $id, $u);
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode(['ok' => true]);
+        exit;
+    }
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode(['ok' => false, 'error' => 'Unknown action']);
+    exit;
+}
+function edit_tmp_dir(){
+    $dir = ROOT . '/.edit_tmp';
+    if(!is_dir($dir)){
+        @mkdir($dir, 0755, true);
+        if(!file_exists($dir . '/.htaccess')) @file_put_contents($dir . '/.htaccess', "Deny from all");
+    }
+    return is_dir($dir) ? $dir : '';
+}
+function edit_cleanup_stale(){
+    $dir = edit_tmp_dir();
+    if($dir === '') return;
+    $files = glob($dir . '/*');
+    if(!is_array($files)) return;
+    $now = time();
+    foreach($files as $f){
+        if(basename($f) === '.htaccess') continue;
+        if(@filemtime($f) < $now - 3600) @unlink($f);
+    }
+}
+function edit_upload_id_valid($id){
+    return is_string($id) && preg_match('/^[a-f0-9]{32}$/', $id) === 1;
 }
 function normalize_entry($name){
     $name = ltrim(trim((string)$name), '/');
@@ -229,7 +600,7 @@ function all_share_entries(){
 }
 function write_htaccess(){
     $ht  = "Options -Indexes\nRewriteEngine On\n";
-    $ht .= "RewriteRule ^(\\.htpasswd\\.php|\\.shares\\.php|\\.config\\.php|\\.backups/|logs/) - [F,L]\n";
+    $ht .= "RewriteRule ^(\\.htpasswd\\.php|\\.shares\\.php|\\.config\\.php|\\.backups/|\\.edit_tmp/|logs/) - [F,L]\n";
     if(!preg_match('/^s-[a-zA-Z0-9_-]+\.php$/i', S_NAME)){
         $ht .= "RewriteRule ^s-[a-zA-Z0-9_-]+\\.php(.*)$ " . S_NAME . "$1 [L,QSA]\n";
     }
@@ -537,8 +908,17 @@ $L = [
         'checking'=>'检查中...','check_failed'=>'校验失败，请重试',
         'find'=>'查找替换','find_ph'=>'查找内容','repl_ph'=>'替换为','find_next'=>'查找下一个','replace'=>'替换','replace_all'=>'全部替换','case_sensitive'=>'区分大小写',
         'encoding'=>'编码','reload'=>'重新加载','no_matches'=>'未找到匹配','replaced_n'=>'已替换 {n} 处','match_n'=>'共 {n} 处','lines'=>'行','backed_up'=>'已备份',
-        'editor_max'=>'在线编辑大小上限（MB）','editor_max_hint'=>'范围 1–50 MB，默认 2 MB','editor_backup'=>'保存前自动备份','editor_backup_hint'=>'备份保存在隐藏目录 .backups，每个文件保留最近 10 份',
+        'editor_max'=>'在线编辑大小上限（MB）','editor_max_hint'=>'范围 1–50 MB，默认 2 MB','editor_backup'=>'保存前自动备份','editor_backup_hint'=>'在线编辑器保存前自动备份原文件，按下方备份规则清理',
         'default_sort'=>'默认排序','sort_name_asc'=>'名称 A→Z','sort_name_desc'=>'名称 Z→A','sort_time_desc'=>'修改时间 新→旧','sort_time_asc'=>'修改时间 旧→新','sort_size_desc'=>'大小 大→小','sort_size_asc'=>'大小 小→大',
+        'backup_max'=>'每文件最多备份数','backup_max_hint'=>'默认 3 份，超出时自动删除最旧',
+        'backup_retention'=>'备份有效期（天）','backup_retention_hint'=>'默认 7 天，非最新备份过期自动清理',
+        'backup_recycle'=>'删除文件后回收站保留（天）','backup_recycle_hint'=>'默认 7 天，删除文件后其备份保留 7 天再清理',
+        'backup_keep_latest'=>'最新备份永久保留','backup_keep_latest_hint'=>'仅最新一份不受有效期限制',
+        'backups'=>'备份管理','versions'=>'历史版本','backup_title'=>'备份管理','no_backups'=>'暂无备份','restore'=>'恢复','delete'=>'删除',
+        'restore_confirm'=>'确认恢复到该版本？当前文件内容会被覆盖。','delete_backup_confirm'=>'确认删除这个备份？此操作不可恢复。',
+        'recycle_bin'=>'回收站','active_backups'=>'文件备份','deleted_at'=>'删除时间','expires_at'=>'有效期至','permanent_badge'=>'永久保留','latest_badge'=>'最新',
+        'days_left'=>'剩余 {n} 天','backup_restored'=>'已恢复到所选版本','backup_deleted'=>'备份已删除','legacy_backup'=>'历史备份（无路径信息）',
+        'trash_empty'=>'回收站为空','backup_none'=>'该文件暂无备份','backup_rule_summary'=>'最多 {m} 份 · 非最新备份保留 {d} 天 · 最新永久 · 回收站 {r} 天',
     ],
     'en' => [
         'home'=>'Home','back'=>'Back','up'=>'Upload File','up_folder'=>'Folder','new'=>'New Folder','cr'=>'Create','nm'=>'Name','sz'=>'Size','tm'=>'Modified','ac'=>'Actions',
@@ -568,8 +948,17 @@ $L = [
         'checking'=>'Checking...','check_failed'=>'Check failed, please retry',
         'find'=>'Find & Replace','find_ph'=>'Find','repl_ph'=>'Replace with','find_next'=>'Find next','replace'=>'Replace','replace_all'=>'Replace all','case_sensitive'=>'Case sensitive',
         'encoding'=>'Encoding','reload'=>'Reload','no_matches'=>'No matches','replaced_n'=>'Replaced {n}','match_n'=>'{n} matches','lines'=>'lines','backed_up'=>'backed up',
-        'editor_max'=>'Max editable file size (MB)','editor_max_hint'=>'Range 1–50 MB, default 2 MB','editor_backup'=>'Auto backup before save','editor_backup_hint'=>'Stored in hidden .backups folder, keeps latest 10 per file',
+        'editor_max'=>'Max editable file size (MB)','editor_max_hint'=>'Range 1–50 MB, default 2 MB','editor_backup'=>'Auto backup before save','editor_backup_hint'=>'Backs up the original file before editor save; cleaned by the rules below',
         'default_sort'=>'Default Sort','sort_name_asc'=>'Name A→Z','sort_name_desc'=>'Name Z→A','sort_time_desc'=>'Modified newest','sort_time_asc'=>'Modified oldest','sort_size_desc'=>'Size largest','sort_size_asc'=>'Size smallest',
+        'backup_max'=>'Max backups per file','backup_max_hint'=>'Default 3; oldest removed when exceeded',
+        'backup_retention'=>'Backup retention (days)','backup_retention_hint'=>'Default 7 days; non-latest backups expire automatically',
+        'backup_recycle'=>'Recycle bin retention (days)','backup_recycle_hint'=>'Default 7 days; backups of deleted files kept 7 days before purge',
+        'backup_keep_latest'=>'Keep newest backup forever','backup_keep_latest_hint'=>'Only the newest backup ignores the retention period',
+        'backups'=>'Backups','versions'=>'Version History','backup_title'=>'Backup Manager','no_backups'=>'No backups','restore'=>'Restore','delete'=>'Delete',
+        'restore_confirm'=>'Restore this version? The current file content will be overwritten.','delete_backup_confirm'=>'Delete this backup? This cannot be undone.',
+        'recycle_bin'=>'Recycle Bin','active_backups'=>'File Backups','deleted_at'=>'Deleted','expires_at'=>'Expires','permanent_badge'=>'Kept forever','latest_badge'=>'Latest',
+        'days_left'=>'{n} days left','backup_restored'=>'Restored to selected version','backup_deleted'=>'Backup deleted','legacy_backup'=>'Legacy backup (no path info)',
+        'trash_empty'=>'Recycle bin is empty','backup_none'=>'No backups for this file','backup_rule_summary'=>'Max {m} · non-latest kept {d} days · newest forever · recycle bin {r} days',
     ],
 ];
 if(isset($_GET['l']) && in_array($_GET['l'], ['cn', 'en'], true)){
@@ -600,8 +989,24 @@ if(isset($_GET['log_action'])){
     }
 }
 
+if(isset($_GET['backup_action']) || isset($_POST['backup_action'])){
+    backup_handle_request();
+    exit;
+}
+
 $dav = new Dav();
 if($_SERVER['REQUEST_METHOD'] === 'POST'){
+    if(empty($_POST) && empty($_FILES) && intval($_SERVER['CONTENT_LENGTH'] ?? 0) > 0){
+        $wantsJson = !empty($_SERVER['HTTP_X_REQUESTED_WITH']) || strpos($_SERVER['HTTP_ACCEPT'] ?? '', 'application/json') !== false;
+        http_response_code(413);
+        if($wantsJson){
+            header('Content-Type: application/json; charset=utf-8');
+            echo json_encode(['ok' => false, 'error' => 'POST body exceeds server limit (post_max_size=' . ini_get('post_max_size') . ')']);
+        } else {
+            echo 'Payload Too Large';
+        }
+        exit;
+    }
     if(isset($_FILES['f']) || isset($_POST['md']) || isset($_POST['act']) || isset($_POST['s_act']) || isset($_POST['set_act'])) $dav->handleBrowser();
     else $dav->serve();
 } else {
@@ -769,6 +1174,7 @@ class Dav {
         } elseif(isset($_POST['act'])){
             $act = (string)$_POST['act'];
             if($act === 'save'){ $this->saveText(); return; }
+            if(in_array($act, ['save_begin', 'save_chunk', 'save_finish', 'save_abort'], true)){ $this->saveChunkAction($act); return; }
             if(isset($_POST['n'])){
                 $names = is_array($_POST['n']) ? $_POST['n'] : [$_POST['n']];
                 foreach($names as $n){
@@ -777,16 +1183,21 @@ class Dav {
                     $t = $this->path . '/' . $n;
                     if(!file_exists($t) && !is_link($t)) continue;
 
+                    $oldRel = str_replace('\\', '/', ltrim(substr($t, strlen(S_PATH)), '/\\'));
                     if($act === 'rn'){
                         $nn = trim((string)($_POST['nn'] ?? ''));
                         if($nn !== '' && !$this->isDenied($nn) && !file_exists(dirname($t) . '/' . $nn)){
-                            if(@rename($t, dirname($t) . '/' . $nn)){
+                            $newPath = dirname($t) . '/' . $nn;
+                            if(@rename($t, $newPath)){
+                                $newRel = str_replace('\\', '/', ltrim(substr($newPath, strlen(S_PATH)), '/\\'));
+                                backup_update_paths($oldRel, $newRel);
                                 $this->cleanShare($t);
                                 log_action('RENAME', $n . '->' . $nn, $u);
                             }
                         }
                     } elseif($act === 'rm'){
                         if($this->safeDel($t)){
+                            backup_mark_deleted($oldRel);
                             $this->cleanShare($t);
                             log_action('DELETE', $n, $u);
                         }
@@ -800,6 +1211,8 @@ class Dav {
                         if(!is_dir($dstDir)) @mkdir($dstDir, 0755, true);
                         if($act === 'mv'){
                             if(@rename($t, $dst) || ($this->safeCopy($t, $dst) && $this->safeDel($t))){
+                                $newRel = str_replace('\\', '/', ltrim(substr($dst, strlen(S_PATH)), '/\\'));
+                                backup_update_paths($oldRel, $newRel);
                                 $this->cleanShare($t);
                                 log_action('MOVE', $n . ' to ' . $tg, $u);
                             }
@@ -820,7 +1233,13 @@ class Dav {
     private function saveText(){
         global $u;
         $n = basename((string)($_POST['n'] ?? ''));
-        $content = isset($_POST['content']) ? (string)$_POST['content'] : '';
+        if(isset($_POST['content_b64'])){
+            $decoded = base64_decode((string)$_POST['content_b64'], true);
+            if($decoded === false) $this->jsonOut(['ok' => false, 'error' => 'Invalid content encoding'], 400);
+            $content = $decoded;
+        } else {
+            $content = isset($_POST['content']) ? (string)$_POST['content'] : '';
+        }
         $enc = normalize_encoding($_POST['enc'] ?? 'UTF-8');
         if($enc === '') $enc = 'UTF-8';
         if($n === '' || $this->isDenied($n)) $this->jsonOut(['ok' => false, 'error' => 'Invalid file name'], 400);
@@ -832,18 +1251,45 @@ class Dav {
         $writeData = convert_from_utf8($content, $enc);
         if($writeData === false) $this->jsonOut(['ok' => false, 'error' => 'Encoding conversion unavailable'], 400);
         if(strlen($writeData) > $limit) $this->jsonOut(['ok' => false, 'error' => 'File too large'], 413);
+        $res = $this->finishEditorSave($target, $n, $enc, $writeData, null);
+        $this->jsonOut($res);
+    }
+
+    private function finishEditorSave($target, $n, $enc, $writeData = null, $partFile = null){
+        global $u;
+        $limit = edit_max_bytes();
+        if($partFile !== null){
+            $sizeNow = @filesize($partFile);
+            if($sizeNow === false) $this->jsonOut(['ok' => false, 'error' => 'Temp file missing'], 500);
+            if($sizeNow > $limit) $this->jsonOut(['ok' => false, 'error' => 'File too large'], 413);
+        } else {
+            if(strlen((string)$writeData) > $limit) $this->jsonOut(['ok' => false, 'error' => 'File too large'], 413);
+        }
         $backup = '';
         if(editor_backup_enabled()){
             $rel = str_replace('\\', '/', ltrim(substr($target, strlen(S_PATH)), '/\\'));
             $backup = backup_editor_file($target, $rel);
         }
-        $bytes = @file_put_contents($target, $writeData, LOCK_EX);
-        if($bytes === false) $this->jsonOut(['ok' => false, 'error' => 'Write failed'], 500);
+        if($partFile !== null){
+            if(!@rename($partFile, $target)){
+                $data = @file_get_contents($partFile);
+                if($data === false || @file_put_contents($target, $data, LOCK_EX) === false){
+                    $this->jsonOut(['ok' => false, 'error' => 'Write failed'], 500);
+                }
+                @unlink($partFile);
+            }
+            @chmod($target, 0644);
+            $bytes = @filesize($target);
+            if($bytes === false) $bytes = 0;
+        } else {
+            $bytes = @file_put_contents($target, (string)$writeData, LOCK_EX);
+            if($bytes === false) $this->jsonOut(['ok' => false, 'error' => 'Write failed'], 500);
+        }
         @touch($target);
         clearstatcache(true, $target);
         log_action('FILE_EDIT', 'File: ' . $n . ' (' . $bytes . ' bytes, ' . $enc . ')', $u);
         $size = filesize($target);
-        $this->jsonOut([
+        return [
             'ok' => true,
             'bytes' => $bytes,
             'size' => $size,
@@ -851,7 +1297,143 @@ class Dav {
             'mtime' => date('Y-m-d H:i', filemtime($target)),
             'enc' => $enc,
             'backup' => $backup !== '',
-        ]);
+        ];
+    }
+
+    private function saveChunkAction($act){
+        // Release the session lock early so parallel chunk requests can run concurrently
+        if(session_status() === PHP_SESSION_ACTIVE) session_write_close();
+        $dir = edit_tmp_dir();
+        if($dir === '') $this->jsonOut(['ok' => false, 'error' => 'Temp dir not writable'], 500);
+
+        if($act === 'save_begin'){
+            $n = basename((string)($_POST['n'] ?? ''));
+            $enc = normalize_encoding($_POST['enc'] ?? 'UTF-8');
+            if($enc === '') $enc = 'UTF-8';
+            $totalBytes = max(0, intval($_POST['total_bytes'] ?? 0));
+            $totalChunks = max(1, intval($_POST['total_chunks'] ?? 1));
+            if($totalChunks > 20000) $this->jsonOut(['ok' => false, 'error' => 'Too many chunks'], 400);
+            if($n === '' || $this->isDenied($n)) $this->jsonOut(['ok' => false, 'error' => 'Invalid file name'], 400);
+            $target = $this->path . '/' . $n;
+            if(!is_file($target)) $this->jsonOut(['ok' => false, 'error' => 'File not found'], 404);
+            if(!is_text_file($n)) $this->jsonOut(['ok' => false, 'error' => 'Not an editable text file'], 400);
+            if($totalBytes > edit_max_bytes()) $this->jsonOut(['ok' => false, 'error' => 'File too large'], 413);
+            edit_cleanup_stale();
+            $id = bin2hex(random_bytes(16));
+            $meta = [
+                'n' => $n,
+                'enc' => $enc,
+                'total_chunks' => $totalChunks,
+                'sid' => hash('sha256', session_id()),
+                'created' => time(),
+            ];
+            $metaPath = $dir . '/' . $id . '.json';
+            if(@file_put_contents($metaPath, json_encode($meta), LOCK_EX) === false){
+                $this->jsonOut(['ok' => false, 'error' => 'Temp meta create failed'], 500);
+            }
+            $this->jsonOut(['ok' => true, 'upload_id' => $id]);
+        }
+
+        $id = (string)($_POST['upload_id'] ?? '');
+        if(!edit_upload_id_valid($id)) $this->jsonOut(['ok' => false, 'error' => 'Invalid upload id'], 400);
+        $metaPath = $dir . '/' . $id . '.json';
+        $meta = is_file($metaPath) ? json_decode((string)@file_get_contents($metaPath), true) : null;
+        if(!is_array($meta) || !hash_equals((string)($meta['sid'] ?? ''), hash('sha256', session_id()))){
+            $this->jsonOut(['ok' => false, 'error' => 'Upload session expired'], 404);
+        }
+
+        if($act === 'save_abort'){
+            $this->cleanupEditUpload($dir, $id);
+            $this->jsonOut(['ok' => true]);
+        }
+
+        if($act === 'save_chunk'){
+            // Chunks may arrive in any order (parallel upload); each chunk is stored separately
+            $idx = intval($_POST['index'] ?? -1);
+            $totalChunks = intval($meta['total_chunks'] ?? 0);
+            if($idx < 0 || $totalChunks < 1 || $idx >= $totalChunks) $this->jsonOut(['ok' => false, 'error' => 'Invalid chunk index'], 400);
+            if(isset($_POST['data_b64'])){
+                $decoded = base64_decode((string)$_POST['data_b64'], true);
+                if($decoded === false) $this->jsonOut(['ok' => false, 'error' => 'Invalid chunk encoding'], 400);
+                $data = $decoded;
+            } else {
+                $data = isset($_POST['data']) ? (string)$_POST['data'] : '';
+            }
+            $enc = (string)($meta['enc'] ?? 'UTF-8');
+            $converted = convert_from_utf8($data, $enc);
+            if($converted === false) $this->jsonOut(['ok' => false, 'error' => 'Encoding conversion unavailable'], 400);
+            if(strlen($converted) > edit_max_bytes()) $this->jsonOut(['ok' => false, 'error' => 'File too large'], 413);
+            $chunkPath = $dir . '/' . $id . '.' . $idx . '.chunk';
+            $w = @file_put_contents($chunkPath, $converted, LOCK_EX);
+            if($w === false) $this->jsonOut(['ok' => false, 'error' => 'Write failed'], 500);
+            $this->jsonOut(['ok' => true, 'index' => $idx]);
+        }
+
+        if($act === 'save_finish'){
+            $total = intval($meta['total_chunks'] ?? 0);
+            if($total < 1) $this->jsonOut(['ok' => false, 'error' => 'Invalid upload'], 400);
+            if(isset($_POST['total_chunks']) && intval($_POST['total_chunks']) !== $total){
+                $this->cleanupEditUpload($dir, $id);
+                $this->jsonOut(['ok' => false, 'error' => 'Incomplete upload'], 400);
+            }
+            $n = (string)($meta['n'] ?? '');
+            if($n === '' || $this->isDenied($n)) $this->jsonOut(['ok' => false, 'error' => 'Invalid file name'], 400);
+            $target = $this->path . '/' . $n;
+            if(!is_file($target)){
+                $this->cleanupEditUpload($dir, $id);
+                $this->jsonOut(['ok' => false, 'error' => 'File not found'], 404);
+            }
+            $enc = (string)($meta['enc'] ?? 'UTF-8');
+            $fullPath = $dir . '/' . $id . '.full';
+            $out = @fopen($fullPath, 'wb');
+            if(!$out){
+                $this->cleanupEditUpload($dir, $id);
+                $this->jsonOut(['ok' => false, 'error' => 'Temp file create failed'], 500);
+            }
+            $limit = edit_max_bytes();
+            $totalBytes = 0;
+            $okAll = true;
+            $tooBig = false;
+            $in = null;
+            for($i = 0; $i < $total; $i++){
+                $cp = $dir . '/' . $id . '.' . $i . '.chunk';
+                if(!is_file($cp)){ $okAll = false; break; }
+                $in = @fopen($cp, 'rb');
+                if(!$in){ $okAll = false; break; }
+                while(!feof($in)){
+                    $buf = fread($in, 65536);
+                    if($buf === false) break;
+                    if($buf !== ''){
+                        $totalBytes += strlen($buf);
+                        if($totalBytes > $limit){ $tooBig = true; $okAll = false; break 2; }
+                        if(@fwrite($out, $buf) === false){ $okAll = false; break 2; }
+                    }
+                }
+                fclose($in);
+                $in = null;
+            }
+            if(is_resource($in)) fclose($in);
+            fclose($out);
+            if(!$okAll){
+                @unlink($fullPath);
+                $this->cleanupEditUpload($dir, $id);
+                $this->jsonOut(['ok' => false, 'error' => $tooBig ? 'File too large' : 'Incomplete upload'], $tooBig ? 413 : 400);
+            }
+            $res = $this->finishEditorSave($target, $n, $enc, null, $fullPath);
+            $this->cleanupEditUpload($dir, $id);
+            $this->jsonOut($res);
+        }
+
+        $this->jsonOut(['ok' => false, 'error' => 'Unknown action'], 400);
+    }
+
+    private function cleanupEditUpload($dir, $id){
+        $files = glob($dir . '/' . $id . '.*');
+        if(!is_array($files)) return;
+        foreach($files as $f){
+            if(basename($f) === '.htaccess') continue;
+            @unlink($f);
+        }
     }
 
     private function handleShareAction(){
@@ -1058,10 +1640,21 @@ class Dav {
                 $allowed = ['name_asc', 'name_desc', 'time_desc', 'time_asc', 'size_desc', 'size_asc'];
                 if(!in_array($sort, $allowed, true)) $sort = 'name_asc';
                 $c['default_sort'] = $sort;
+                if(isset($_POST['backup_max'])){
+                    $c['backup_max'] = max(1, min(50, intval($_POST['backup_max'])));
+                }
+                if(isset($_POST['backup_retention_days'])){
+                    $c['backup_retention_days'] = max(1, min(365, intval($_POST['backup_retention_days'])));
+                }
+                if(isset($_POST['backup_recycle_days'])){
+                    $c['backup_recycle_days'] = max(1, min(365, intval($_POST['backup_recycle_days'])));
+                }
+                $c['backup_keep_latest'] = !empty($_POST['backup_keep_latest']);
             }
             cfg_save($c);
             write_htaccess();
-            log_action('SETTINGS_UPDATE', 'Entry: ' . $newEntry . ' | EditMax: ' . intval($c['edit_max'] ?? 0) . ' | Backup: ' . (!empty($c['editor_backup']) ? 'on' : 'off') . ' | Sort: ' . ($c['default_sort'] ?? ''), $u);
+            backup_gc();
+            log_action('SETTINGS_UPDATE', 'Entry: ' . $newEntry . ' | EditMax: ' . intval($c['edit_max'] ?? 0) . ' | Backup: ' . (!empty($c['editor_backup']) ? 'on' : 'off') . ' | Sort: ' . ($c['default_sort'] ?? '') . ' | BackupMax: ' . backup_max_count() . ' | RetDays: ' . backup_retention_days() . ' | RecycleDays: ' . backup_recycle_days(), $u);
             $_SESSION['flash'] = ['type' => 'ok', 'msg' => T('settings_saved') . ': ' . $newEntry];
             $this->back();
         }
@@ -1120,9 +1713,13 @@ class Dav {
     private function DELETE(){
         global $u;
         if((file_exists($this->path) || is_link($this->path)) && $this->path !== S_PATH){
-            $this->cleanShare($this->path);
-            if($this->safeDel($this->path)){ log_action('WEBDAV_DELETE', $this->req, $u); http_response_code(204); }
-            else http_response_code(500);
+            $rel = str_replace('\\', '/', ltrim(substr($this->path, strlen(S_PATH)), '/\\'));
+            if($this->safeDel($this->path)){
+                backup_mark_deleted($rel);
+                $this->cleanShare($this->path);
+                log_action('WEBDAV_DELETE', $this->req, $u);
+                http_response_code(204);
+            } else http_response_code(500);
         } else http_response_code(403);
     }
     private function MKCOL(){
@@ -1186,6 +1783,9 @@ class Dav {
                 if($this->safeCopy($this->path, $dst)){ $this->safeDel($this->path); }
                 else { http_response_code(500); exit; }
             }
+            $oldRel = str_replace('\\', '/', ltrim(substr($this->path, strlen(S_PATH)), '/\\'));
+            $newRel = str_replace('\\', '/', ltrim(substr($dst, strlen(S_PATH)), '/\\'));
+            backup_update_paths($oldRel, $newRel);
             $this->cleanShare($this->path);
             log_action('WEBDAV_MOVE', $this->req . '->' . $rd, $u);
             http_response_code(201);
@@ -1241,6 +1841,7 @@ class Dav {
 
     private function HTML(){
         global $csrf, $lang, $L;
+        backup_gc_if_due();
         $l = @scandir($this->path);
         if($l === false) $l = [];
         $sortKey = default_sort_key();
@@ -1323,6 +1924,7 @@ class Dav {
             'rm' => '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>',
             'log' => '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-5 14H7v-2h7v2zm3-4H7v-2h10v2zm0-4H7V7h10v2z"/></svg>',
             'gear' => '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.03 7.03 0 0 0-1.63-.94l-.36-2.54a.5.5 0 0 0-.5-.42h-3.84a.5.5 0 0 0-.5.42l-.36 2.54c-.58.23-1.13.54-1.63.94l-2.39-.96a.5.5 0 0 0-.6.22L2.71 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.13.22.39.31.6.22l2.39-.96c.5.4 1.05.72 1.63.94l.36 2.54c.04.24.25.42.5.42h3.84c.25 0 .46-.18.5-.42l.36-2.54c.58-.23 1.13-.54 1.63-.94l2.39.96c.22.09.48 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7z"/></svg>',
+            'bk' => '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z"/></svg>',
             'unsh' => '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M17 7h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1 0 1.43-.98 2.63-2.31 2.98l1.46 1.46C20.88 15.61 22 13.95 22 12c0-2.76-2.24-5-5-5zm-1 4h-2.19l2 2H16v-2zM2 4.27l3.11 3.11A4.991 4.991 0 0 0 2 12c0 2.76 2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1 0-1.59 1.21-2.9 2.76-3.07L8.73 11H8v2h2.73L13 15.27V17h1.73l4.01 4L20 19.74 3.27 3 2 4.27z"/></svg>',
         ];
 
@@ -1341,6 +1943,7 @@ class Dav {
             'entry' => $globalEntry,
             'dirUrl' => $dirUrl,
             'editMax' => edit_max_bytes(),
+            'chunkBytes' => editor_chunk_bytes(),
             'quickToken' => $quickS,
             'quickLink' => $quickLink,
             'quickShare' => $quickShare,
@@ -1512,7 +2115,25 @@ class Dav {
         .set-grid .form-input,.set-grid .form-select{padding:7px 10px;font-size:13px}
         .set-check{display:flex;align-items:center;gap:7px;font-size:13px;cursor:pointer;margin-top:6px}
         .set-check input{width:15px;height:15px;accent-color:var(--p);margin:0}
-        @media(max-width:560px){.set-grid{grid-template-columns:1fr}.ed-bar,.ed-find{padding:8px 12px}.ed-count{width:100%;margin-left:0}}
+        .mb.bk-modal{max-width:720px;width:94%;box-sizing:border-box;max-height:88vh;display:flex;flex-direction:column;padding:18px 20px}
+        .bk-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;flex-shrink:0}
+        .bk-head h3{margin:0;font-size:18px}
+        .bk-body{overflow-y:auto;min-height:80px;padding-right:2px}
+        .bk-section-title{font-size:12px;font-weight:700;color:var(--pd);margin:10px 0 6px;display:flex;align-items:center;gap:6px}
+        .dark .bk-section-title{color:var(--p)}
+        .bk-rule{font-size:11px;color:#78909c;font-weight:400;margin-bottom:8px;line-height:1.4}
+        .bk-group{border:1px solid var(--bd);border-radius:10px;margin-bottom:10px;overflow:hidden}
+        .bk-group-head{padding:7px 10px;background:rgba(92,107,192,0.06);font-size:13px;font-weight:600;display:flex;justify-content:space-between;gap:8px;align-items:center;word-break:break-all}
+        .bk-row{display:flex;align-items:center;gap:6px 8px;padding:7px 10px;border-top:1px solid var(--bd);font-size:12px;flex-wrap:wrap}
+        .bk-time{font-family:ui-monospace,Consolas,monospace;font-weight:600;color:var(--tx)}
+        .bk-meta{color:#78909c}
+        .bk-acts{margin-left:auto;display:flex;gap:6px}
+        .bk-badge{font-size:10px;padding:1px 6px;border-radius:999px;font-weight:600;background:rgba(38,166,154,.12);color:var(--ac);white-space:nowrap}
+        .bk-badge.del{background:rgba(239,83,80,.12);color:var(--er)}
+        .bk-badge.warn{background:rgba(251,140,0,.12);color:var(--wa)}
+        .bk-btn{padding:3px 9px;font-size:12px;border-width:1px;border-radius:6px;box-shadow:none}
+        .bk-empty{text-align:center;color:#78909c;padding:26px 10px;font-size:13px}
+        @media(max-width:560px){.set-grid{grid-template-columns:1fr}.ed-bar,.ed-find{padding:8px 12px}.ed-count{width:100%;margin-left:0}.mb.bk-modal{padding:14px 12px;width:96%}}
         </style></head><body class="<?=$dk?>">
         <div class="drop-overlay"><div><?=T('drag_tip')?></div></div>
         <div class="box">
@@ -1523,6 +2144,7 @@ class Dav {
                 <input class="nav-input" id="pathBar" value="<?=htmlspecialchars($this->req === '/' ? '' : ltrim($this->req, '/'), ENT_QUOTES, 'UTF-8')?>" placeholder="<?=T('path_ph')?>" onkeydown="if(event.key==='Enter') goToPath(this.value)">
             </div>
             <div style="display:flex;gap:10px;align-items:center">
+                <button class="ab" onclick="openBackups('')" title="<?=T('backups')?>" style="padding:8px"><?=$I['bk']?></button>
                 <button class="ab" onclick="openSettings()" title="<?=T('set_title')?>" style="padding:8px"><?=$I['gear']?></button>
                 <?php if(LOG_ENABLED): ?><button onclick="showLogs()" class="ab" title="<?=T('log_title')?>" style="padding:8px"><?=$I['log']?></button><?php endif; ?>
                 <button class="tg" onclick="mode()"><svg class="float-icon" width="24" height="24" viewBox="0 0 24 24" fill="#FDB813"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg></button>
@@ -1624,6 +2246,25 @@ class Dav {
                         <label class="set-check"><input type="checkbox" name="editor_backup" value="1" <?=editor_backup_enabled() ? 'checked' : ''?>> <span><?=T('editor_backup')?></span></label>
                         <div class="form-hint"><?=T('editor_backup_hint')?></div>
                     </div>
+                    <div class="form-group">
+                        <label class="form-label"><?=T('backup_max')?></label>
+                        <input type="number" name="backup_max" class="form-input" min="1" max="50" step="1" value="<?=backup_max_count()?>">
+                        <div class="form-hint"><?=T('backup_max_hint')?></div>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label"><?=T('backup_retention')?></label>
+                        <input type="number" name="backup_retention_days" class="form-input" min="1" max="365" step="1" value="<?=backup_retention_days()?>">
+                        <div class="form-hint"><?=T('backup_retention_hint')?></div>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label"><?=T('backup_recycle')?></label>
+                        <input type="number" name="backup_recycle_days" class="form-input" min="1" max="365" step="1" value="<?=backup_recycle_days()?>">
+                        <div class="form-hint"><?=T('backup_recycle_hint')?></div>
+                    </div>
+                    <div class="form-group" style="display:flex;flex-direction:column;justify-content:center">
+                        <label class="set-check"><input type="checkbox" name="backup_keep_latest" value="1" <?=backup_keep_latest() ? 'checked' : ''?>> <span><?=T('backup_keep_latest')?></span></label>
+                        <div class="form-hint"><?=T('backup_keep_latest_hint')?></div>
+                    </div>
                 </div>
                 <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px">
                     <button type="button" class="btn" onclick="cl()"><?=T('cc')?></button>
@@ -1646,6 +2287,7 @@ class Dav {
                 <label><?=T('encoding')?> <select id="edEnc" class="form-select"><option value="UTF-8">UTF-8</option><option value="GBK">GBK</option></select></label>
                 <button type="button" class="btn ed-btn" onclick="reloadEditor()"><?=T('reload')?></button>
                 <button type="button" class="btn ed-btn" id="edFindBtn" onclick="toggleFind()"><?=T('find')?></button>
+                <button type="button" class="btn ed-btn" onclick="openBackups(edFile)"><?=T('versions')?></button>
                 <span id="edCount" class="ed-count"></span>
             </div>
             <div id="edFindBar" class="ed-find">
@@ -1673,6 +2315,12 @@ class Dav {
                 <button type="button" class="btn bp" onclick="copyLink('qrLink')"><?=T('cpl')?></button>
                 <button type="button" class="btn" onclick="cl()"><?=T('cc')?></button>
             </div>
+        </div></div>
+
+        <!-- Backup manager modal -->
+        <div id="bkModal" class="mod" style="display:none"><div class="mb bk-modal">
+            <div class="bk-head"><h3 id="bkTitle"><?=T('backup_title')?></h3><button type="button" class="btn" onclick="closeBackups()"><?=T('cc')?></button></div>
+            <div id="bkBody" class="bk-body"></div>
         </div></div>
 
         <?php if(LOG_ENABLED): ?><div id="logModal" class="mod" style="display:none"><div class="mb" style="max-width:800px"><h3 style="margin-top:0;display:flex;justify-content:space-between;align-items:center"><span><?=T('log_title')?></span><div style="display:flex;gap:8px"><a href="?log_action=download" class="btn" style="font-size:13px"><?=T('log_download')?></a><a href="?log_action=clear" class="btn bd" style="font-size:13px" onclick="return confirm('Clear logs?')"><?=T('log_clear')?></a><button class="btn" onclick="cl()"><?=T('cc')?></button></div></h3><div style="max-height:400px;overflow-y:auto;background:rgba(0,0,0,0.03);border-radius:10px;padding:16px;margin-top:16px"><pre style="margin:0;font-size:12px;line-height:1.5;color:var(--tx)"><?php if(LOG_ENABLED){$log_file=LOG_PATH.'/'.date('Y-m-d').'.log';echo htmlspecialchars(file_exists($log_file)?file_get_contents($log_file):'No logs today.');} ?></pre></div></div></div><?php endif; ?>
@@ -1703,7 +2351,7 @@ var qrcode=function(){var t=function(t,r){var e=t,n=g[r],o=null,i=0,a=null,u=[],
         }
         function showLogs(){ if($('logModal')) $('logModal').style.display = 'flex'; }
         function openSettings(){ if($('setModal')) $('setModal').style.display = 'flex'; }
-        function cl(){ ['md','logModal','setModal','qrModal'].forEach(id => { if($(id)) $(id).style.display = 'none'; }); }
+        function cl(){ ['md','logModal','setModal','qrModal','bkModal'].forEach(id => { if($(id)) $(id).style.display = 'none'; }); }
 
         // DOM-based form submit (no HTML string escaping issues, safe for special chars in passwords/names)
         function pf(fields){
@@ -1844,6 +2492,127 @@ var qrcode=function(){var t=function(t,r){var e=t,n=g[r],o=null,i=0,a=null,u=[],
         }
         function prefGet(k, def){ try { const v = localStorage.getItem(k); return v === null ? def : v; } catch(e) { return def; } }
         function prefSet(k, v){ try { localStorage.setItem(k, String(v)); } catch(e) {} }
+        function escHtml(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+        let bkFileFilter = '';
+        function closeBackups(){ if($('bkModal')) $('bkModal').style.display = 'none'; }
+        async function openBackups(file){
+            bkFileFilter = file || '';
+            $('bkTitle').textContent = bkFileFilter ? L.versions : L.backup_title;
+            $('bkBody').innerHTML = '<div class="bk-empty">' + L.loading + '</div>';
+            $('bkModal').style.display = 'flex';
+            await loadBackups();
+        }
+        async function loadBackups(){
+            const url = base + '/' + CFG.sname + '?backup_action=list' + (bkFileFilter ? '&file=' + encodeURIComponent(bkFileFilter) : '') + '&_=' + Date.now();
+            try {
+                const r = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
+                const j = await r.json();
+                if(!j || !j.ok) throw new Error((j && j.error) || ('HTTP ' + r.status));
+                renderBackups(j);
+            } catch(e) {
+                $('bkBody').innerHTML = '<div class="bk-empty">' + escHtml(L.load_fail + (e && e.message ? ': ' + e.message : '')) + '</div>';
+            }
+        }
+        function bkGroupLabel(path, prefix){
+            return path !== '' ? path : (L.legacy_backup + ' #' + prefix);
+        }
+        function bkRowHtml(r, isTrash){
+            let badges = '';
+            if(!isTrash){
+                if(r.latest) badges += '<span class="bk-badge">' + escHtml(L.latest_badge) + (r.expires_at === 0 ? ' · ' + escHtml(L.permanent_badge) : '') + '</span>';
+            } else {
+                badges += '<span class="bk-badge del">' + escHtml(L.recycle_bin) + '</span>';
+            }
+            let meta = escHtml(r.size_h);
+            if(isTrash){
+                meta += ' · ' + escHtml(L.deleted_at) + ' ' + escHtml(r.deleted_str) + ' · ' + escHtml(L.days_left.replace('{n}', r.days_left));
+            } else if(r.expires_at > 0){
+                meta += ' · ' + escHtml(L.expires_at) + ' ' + escHtml(r.expires_str);
+            }
+            let acts = '';
+            if(r.can_restore) acts += '<button type="button" class="btn bp bk-btn" onclick="restoreBackup(\'' + r.id + '\')">' + escHtml(L.restore) + '</button>';
+            acts += '<button type="button" class="btn bd bk-btn" onclick="deleteBackup(\'' + r.id + '\')">' + escHtml(L.delete) + '</button>';
+            return '<div class="bk-row"><span class="bk-time">' + escHtml(r.time_str) + '</span>' + badges + '<span class="bk-meta">' + meta + '</span><span class="bk-acts">' + acts + '</span></div>';
+        }
+        function renderBackups(j){
+            const recs = Array.isArray(j.records) ? j.records : [];
+            const active = recs.filter(r => !r.deleted_at);
+            const trash = recs.filter(r => !!r.deleted_at);
+            const body = $('bkBody');
+            if(recs.length === 0){
+                body.innerHTML = '<div class="bk-empty">' + escHtml(bkFileFilter ? L.backup_none : L.no_backups) + '</div>';
+                return;
+            }
+            let html = '<div class="bk-rule">' + escHtml(L.backup_rule_summary.replace('{m}', j.max_backups).replace('{d}', j.retention_days).replace('{r}', j.recycle_days)) + '</div>';
+            if(active.length){
+                html += '<div class="bk-section-title">' + escHtml(L.active_backups) + '</div>';
+                const groups = {};
+                active.forEach(r => {
+                    const key = r.path !== '' ? r.path : ('#' + r.prefix);
+                    if(!groups[key]) groups[key] = { path: r.path, prefix: r.prefix, rows: [] };
+                    groups[key].rows.push(r);
+                });
+                const keys = Object.keys(groups).sort((a, b) => (groups[b].rows[0].time || 0) - (groups[a].rows[0].time || 0));
+                keys.forEach(k => {
+                    const g = groups[k];
+                    html += '<div class="bk-group"><div class="bk-group-head"><span>' + escHtml(bkGroupLabel(g.path, g.prefix)) + '</span><span class="bk-meta">' + g.rows.length + '</span></div>';
+                    g.rows.forEach(r => { html += bkRowHtml(r, false); });
+                    html += '</div>';
+                });
+            }
+            if(trash.length){
+                html += '<div class="bk-section-title">' + escHtml(L.recycle_bin) + ' (' + trash.length + ')</div>';
+                const groups = {};
+                trash.forEach(r => {
+                    const key = r.path !== '' ? r.path : ('#' + r.prefix);
+                    if(!groups[key]) groups[key] = { path: r.path, prefix: r.prefix, rows: [] };
+                    groups[key].rows.push(r);
+                });
+                Object.keys(groups).forEach(k => {
+                    const g = groups[k];
+                    html += '<div class="bk-group"><div class="bk-group-head"><span>' + escHtml(bkGroupLabel(g.path, g.prefix)) + '</span><span class="bk-meta">' + g.rows.length + '</span></div>';
+                    g.rows.forEach(r => { html += bkRowHtml(r, true); });
+                    html += '</div>';
+                });
+            }
+            body.innerHTML = html;
+        }
+        async function backupPost(fields){
+            const fd = new FormData();
+            fd.append('t', csrf);
+            Object.keys(fields).forEach(k => fd.append(k, fields[k]));
+            const r = await fetch(base + '/' + CFG.sname, { method: 'POST', body: fd, credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest' } });
+            const text = await r.text();
+            let j = null; try { j = JSON.parse(text); } catch(e) {}
+            if(!j) throw new Error('HTTP ' + r.status);
+            return j;
+        }
+        async function restoreBackup(id){
+            if(!confirm(L.restore_confirm)) return;
+            try {
+                const j = await backupPost({ backup_action: 'restore', id: id });
+                if(j && j.ok){
+                    showToast(L.backup_restored);
+                    await loadBackups();
+                    if($('edModal').style.display === 'flex' && edFile && j.path){
+                        const parts = j.path.split('/');
+                        const dir = parts.length > 1 ? '/' + parts.slice(0, -1).join('/') : '/';
+                        if(parts[parts.length - 1] === edFile && dir === cur){
+                            edDirty = false;
+                            loadEditorContent(edFile, $('edEnc').value);
+                        }
+                    }
+                } else showToast((j && j.error) || L.save_fail, 'err');
+            } catch(e) { showToast(L.save_fail + (e && e.message ? ': ' + e.message : ''), 'err'); }
+        }
+        async function deleteBackup(id){
+            if(!confirm(L.delete_backup_confirm)) return;
+            try {
+                const j = await backupPost({ backup_action: 'delete', id: id });
+                if(j && j.ok){ showToast(L.backup_deleted); await loadBackups(); }
+                else showToast((j && j.error) || L.save_fail, 'err');
+            } catch(e) { showToast(L.save_fail, 'err'); }
+        }
 
         function shareFile(n, s){
             if(!s || !s.token){ pf({ t: csrf, s_act: 'c_quick', n: n }); return; }
@@ -2144,29 +2913,172 @@ var qrcode=function(){var t=function(t,r){var e=t,n=g[r],o=null,i=0,a=null,u=[],
             $('edModal').style.display = 'none';
             edFile = ''; edDirty = false; edSaving = false;
         }
-        function saveEditor(){
+        function splitUtf8Chunks(str, maxBytes){
+            const out = [];
+            let i = 0;
+            const n = str.length;
+            while(i < n){
+                let bytes = 0, j = i;
+                while(j < n){
+                    const c = str.charCodeAt(j);
+                    let cb = 3, step = 1;
+                    if(c < 0x80) cb = 1;
+                    else if(c < 0x800) cb = 2;
+                    else if(c >= 0xD800 && c <= 0xDBFF && j + 1 < n && str.charCodeAt(j + 1) >= 0xDC00 && str.charCodeAt(j + 1) <= 0xDFFF){ cb = 4; step = 2; }
+                    if(bytes + cb > maxBytes && j > i) break;
+                    bytes += cb; j += step;
+                }
+                out.push(str.slice(i, j));
+                i = j;
+            }
+            return out;
+        }
+        function b64EncodeUtf8(str){
+            const bytes = new TextEncoder().encode(str);
+            let bin = '';
+            const step = 0x8000;
+            for(let i = 0; i < bytes.length; i += step){
+                bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+            }
+            return btoa(bin);
+        }
+        async function saveEditor(){
             if(edSaving || !edFile) return;
             edSaving = true; $('edSave').disabled = true; $('edStatus').textContent = L.saving;
-            const fd = new FormData();
-            fd.append('t', csrf); fd.append('ajax', '1'); fd.append('act', 'save');
-            fd.append('n', edFile); fd.append('cur_dir', cur); fd.append('content', $('edArea').value);
-            fd.append('enc', $('edEnc').value);
-            fetch(location.origin + dirUrl + '/', { method: 'POST', body: fd, credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest' } })
-                .then(r => r.json())
-                .then(j => {
-                    edSaving = false; $('edSave').disabled = false;
-                    if(j && j.ok){
-                        edDirty = false;
-                        $('edStatus').textContent = L.save_ok + ' · ' + j.mtime + (j.backup ? ' · ' + L.backed_up : '');
-                        $('edMeta').textContent = j.size_h;
-                        showToast(L.save_ok);
-                    } else {
-                        const msg = (j && j.error) ? j.error : L.save_fail;
-                        $('edStatus').textContent = msg;
-                        showToast(msg, 'err');
+            const content = $('edArea').value;
+            const enc = $('edEnc').value;
+            const baseUrl = location.origin + dirUrl + '/';
+            const parseResp = async (r) => {
+                const text = await r.text();
+                let j = null;
+                try { j = JSON.parse(text); } catch(e) {}
+                if(!j){
+                    const err = new Error('HTTP ' + r.status + (text ? ': ' + text.slice(0, 160) : ''));
+                    err.status = r.status;
+                    throw err;
+                }
+                j.__status = r.status;
+                return j;
+            };
+            const post = (fd) => fetch(baseUrl, { method: 'POST', body: fd, credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest' } });
+            const finishOk = (j) => {
+                edSaving = false; $('edSave').disabled = false;
+                if(j && j.ok){
+                    edDirty = false;
+                    $('edStatus').textContent = L.save_ok + ' · ' + j.mtime + (j.backup ? ' · ' + L.backed_up : '');
+                    $('edMeta').textContent = j.size_h;
+                    showToast(L.save_ok);
+                } else {
+                    const msg = (j && j.error) ? j.error : L.save_fail;
+                    $('edStatus').textContent = msg;
+                    showToast(msg, 'err');
+                }
+            };
+            const throwIfBad = (j) => {
+                if(j && j.ok) return;
+                const err = new Error((j && j.error) ? j.error : L.save_fail);
+                err.status = (j && j.__status) || 0;
+                err.fromJson = true;
+                throw err;
+            };
+            const uploadChunked = async (chunkSize) => {
+                const chunks = splitUtf8Chunks(content, chunkSize);
+                const beginFd = new FormData();
+                beginFd.append('t', csrf); beginFd.append('ajax', '1'); beginFd.append('act', 'save_begin');
+                beginFd.append('n', edFile); beginFd.append('cur_dir', cur); beginFd.append('enc', enc);
+                beginFd.append('total_bytes', String(new Blob([content]).size)); beginFd.append('total_chunks', String(chunks.length));
+                let j = await parseResp(await post(beginFd));
+                throwIfBad(j);
+                const uploadId = j.upload_id;
+                let finished = false;
+                try {
+                    const total = chunks.length;
+                    let nextIdx = 0, done = 0, firstErr = null;
+                    $('edStatus').textContent = L.saving + ' (0/' + total + ')';
+                    const concurrency = Math.min(6, total);
+                    const worker = async () => {
+                        while(true){
+                            if(firstErr) return;
+                            const i = nextIdx++;
+                            if(i >= total) return;
+                            const cfd = new FormData();
+                            cfd.append('t', csrf); cfd.append('ajax', '1'); cfd.append('act', 'save_chunk');
+                            cfd.append('upload_id', uploadId); cfd.append('index', String(i)); cfd.append('cur_dir', cur);
+                            cfd.append('data_b64', b64EncodeUtf8(chunks[i]));
+                            try {
+                                const rj = await parseResp(await post(cfd));
+                                throwIfBad(rj);
+                                done++;
+                                $('edStatus').textContent = L.saving + ' (' + done + '/' + total + ')';
+                            } catch(err) {
+                                if(!firstErr) firstErr = err;
+                                return;
+                            }
+                        }
+                    };
+                    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+                    if(firstErr) throw firstErr;
+                    const finFd = new FormData();
+                    finFd.append('t', csrf); finFd.append('ajax', '1'); finFd.append('act', 'save_finish');
+                    finFd.append('upload_id', uploadId); finFd.append('total_chunks', String(total)); finFd.append('cur_dir', cur);
+                    j = await parseResp(await post(finFd));
+                    throwIfBad(j);
+                    finished = true;
+                    return j;
+                } finally {
+                    if(!finished){
+                        const ab = new FormData();
+                        ab.append('t', csrf); ab.append('ajax', '1'); ab.append('act', 'save_abort');
+                        ab.append('upload_id', uploadId); ab.append('cur_dir', cur);
+                        try { await post(ab); } catch(e) {}
                     }
-                })
-                .catch(() => { edSaving = false; $('edSave').disabled = false; $('edStatus').textContent = L.save_fail; showToast(L.save_fail, 'err'); });
+                }
+            };
+            try {
+                const totalBytes = new Blob([content]).size;
+                const chunkBytes = CFG.chunkBytes || (32 * 1024);
+                const singleMax = Math.min(16 * 1024, Math.max(2 * 1024, Math.floor(chunkBytes * 0.6)));
+                let saved = null;
+                if(totalBytes <= singleMax){
+                    try {
+                        const fd = new FormData();
+                        fd.append('t', csrf); fd.append('ajax', '1'); fd.append('act', 'save');
+                        fd.append('n', edFile); fd.append('cur_dir', cur); fd.append('enc', enc);
+                        fd.append('content_b64', b64EncodeUtf8(content));
+                        const j = await parseResp(await post(fd));
+                        throwIfBad(j);
+                        saved = j;
+                    } catch(err) {
+                        // WAF/ModSecurity may reject single requests; fall back to chunked transport
+                        if(!(err && !err.fromJson && (err.status === 412 || err.status === 403 || err.status === 413))) throw err;
+                    }
+                }
+                if(!saved){
+                    const sizes = [];
+                    let cs = chunkBytes;
+                    for(let k = 0; k < 4; k++){
+                        sizes.push(cs);
+                        if(cs <= 4 * 1024) break;
+                        cs = Math.max(4 * 1024, Math.floor(cs / 2));
+                    }
+                    let lastErr = null;
+                    for(const sz of sizes){
+                        try { saved = await uploadChunked(sz); break; }
+                        catch(err){
+                            lastErr = err;
+                            const retryable = err && !err.fromJson && (err.status === 412 || err.status === 403 || err.status === 413);
+                            if(!retryable) break;
+                        }
+                    }
+                    if(!saved) throw lastErr || new Error(L.save_fail);
+                }
+                finishOk(saved);
+            } catch(err) {
+                edSaving = false; $('edSave').disabled = false;
+                const msg = L.save_fail + (err && err.message ? ': ' + err.message : '');
+                $('edStatus').textContent = msg;
+                showToast(msg, 'err');
+            }
         }
         // find & replace
         let findTimer = null;
@@ -2322,12 +3234,14 @@ var qrcode=function(){var t=function(t,r){var e=t,n=g[r],o=null,i=0,a=null,u=[],
             if(e.target && e.target.classList && e.target.classList.contains('mod')){
                 if(e.target.id === 'edModal') closeEditor();
                 else if(e.target.id === 'qrModal') $('qrModal').style.display = 'none';
+                else if(e.target.id === 'bkModal') closeBackups();
                 else cl();
             }
         };
         document.addEventListener('keydown', e => {
             if(e.key === 'Escape'){
-                if($('qrModal') && $('qrModal').style.display === 'flex') $('qrModal').style.display = 'none';
+                if($('bkModal') && $('bkModal').style.display === 'flex') closeBackups();
+                else if($('qrModal') && $('qrModal').style.display === 'flex') $('qrModal').style.display = 'none';
                 else if($('edModal') && $('edModal').style.display === 'flex') closeEditor();
                 else cl();
             }
